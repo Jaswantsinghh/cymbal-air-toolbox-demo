@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Import the golden dataset from eval_golden.py
+from .eval_golden import goldens
+
 # Import the main functions from evaluation.py
 from .evaluation import (
     evaluate_response_phase,
@@ -19,9 +22,6 @@ from .evaluation import (
     evaluate_retrieval_trajectory_phase,
     run_llm_for_eval,
 )
-
-# Import the golden dataset from eval_golden.py
-from .eval_golden import goldens
 
 __all__ = [
     "run_llm_for_eval",

@@ -13,115 +13,124 @@
 # limitations under the License.
 
 import json
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence, Tuple
 
 import pandas as pd
-from langchain_core.messages import AIMessage, ToolMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from vertexai.preview.evaluation import EvalTask
 from vertexai.preview.evaluation import _base as evaluation_base
 
 from .eval_golden import EvalData, ToolCall
-from .metrics import response_phase_metrics, retrieval_phase_metrics, retrieval_trajectory_metrics
+from .metrics import (
+    response_phase_metrics,
+    retrieval_phase_metrics,
+    retrieval_trajectory_metrics,
+)
+
+
+def _parse_tool_message_content(content: Any) -> Any:
+    """Decode a ToolMessage payload, keeping it as-is when it is not JSON."""
+    if isinstance(content, str):
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            return content
+    return content
+
+
+def extract_tool_calls_and_context(
+    messages: Sequence[BaseMessage],
+) -> Tuple[List[ToolCall], List[Any]]:
+    """
+    Collect the tool calls made by the model and the tool outputs it received
+    from the messages produced for a single query.
+
+    The booking validation node re-emits the ``insert_ticket`` call as a
+    synthetic AIMessage (marked with ``additional_kwargs["confirmation"]``) to
+    ask the user for confirmation. That message is not a model decision, so it
+    is skipped to keep the trajectory free of duplicate tool calls.
+    """
+    tool_calls: List[ToolCall] = []
+    contexts: List[Any] = []
+    for message in messages:
+        if isinstance(message, AIMessage) and message.tool_calls:
+            if message.additional_kwargs.get("confirmation"):
+                continue
+            for tc in message.tool_calls:
+                tool_calls.append(
+                    ToolCall(name=tc.get("name") or "", arguments=tc.get("args") or {})
+                )
+        elif isinstance(message, ToolMessage):
+            contexts.append(_parse_tool_message_content(message.content))
+    return tool_calls, contexts
+
+
+def _context_to_str(contexts: List[Any]) -> str:
+    return ", ".join(
+        json.dumps(c) if isinstance(c, (dict, list)) else str(c) for c in contexts
+    )
+
+
+async def _invoke_query(orc: Any, session_id: str, query: str) -> Dict[str, Any]:
+    """Run one query, confirming the ticket booking when the agent asks for it."""
+    response = await orc.user_session_invoke(session_id, query)
+    if response and "confirmation" in response:
+        # Human-in-the-loop: accept the booking so the trajectory completes.
+        response = await orc.user_session_insert_ticket(session_id)
+    return response
+
 
 async def _run_llm_for_eval_langgraph(
     eval_list: List[EvalData], orc: Any, session: Dict, session_id: str
 ) -> List[EvalData]:
     """
     Populate EvalData with LangGraph orchestration results.
-    `orc` is expected to be the main orchestrator object.
+    `orc` is expected to be the main orchestrator object (agent.Agent).
     """
-    print(" Running evaluation using LangGraph logic...")
+    print("Running evaluation using LangGraph logic...")
     for i, eval_data in enumerate(eval_list):
-        print(f"\n---  LangGraph - Processing EvalData {i+1}/{len(eval_list)} ---")
-        print(f" LangGraph - Query: '{eval_data.query}'")
-        query_response = None
+        print(f"--- [{i + 1}/{len(eval_list)}] {eval_data.query}")
         try:
             config = orc.get_config(session_id)
-            initial_messages = orc._langgraph_app.get_state(config).values.get("messages", [])
-            initial_message_count = len(initial_messages)
-            print(f" LangGraph - Initial message count: {initial_message_count}")
+            initial_message_count = len(
+                orc._langgraph_app.get_state(config).values.get("messages", [])
+            )
+            query_response = await _invoke_query(orc, session_id, eval_data.query or "")
 
-            print(f" LangGraph - Calling orc.user_session_invoke('{session_id}', '{eval_data.query}')")
-            query_response = await orc.user_session_invoke(session_id, eval_data.query)
-            print(f" LangGraph - orc.user_session_invoke returned for initial query.")
-
-            if query_response and query_response.get("confirmation"):
-                print(f" LangGraph - Confirmation key detected. Calling orc.user_session_insert_ticket('{session_id}').")
-                if hasattr(orc, "user_session_insert_ticket"):
-                    confirmation_response = await orc.user_session_insert_ticket(session_id)
-                    print(f" LangGraph - user_session_insert_ticket (confirmation) returned.")
-                    query_response = confirmation_response
-                else:
-                    print("ERROR: LangGraph - Orchestrator has no 'user_session_insert_ticket' method!")
-
-        except Exception as e:
-            print(f"ERROR: LangGraph - Error invoking agent for query '{eval_data.query}': {e}")
-            continue
-        else:
-            eval_data.llm_output = query_response.get("output")
-            print(f" LangGraph - Extracted llm_output: {eval_data.llm_output}")
-            llm_tool_calls = []
-            contexts = []
-
-            state = query_response.get("state", {})
-            messages = state.get("messages", [])
-            print(f" LangGraph - Found {len(messages)} messages in state.")
-
-            new_messages = messages[initial_message_count:]
-            print(f" LangGraph - Processing {len(new_messages)} new messages.")
-            has_tool_message = False
-            for j, message in enumerate(new_messages):
-                print(f" LangGraph - Inspecting new message {j}: Type={type(message).__name__}")
-                if isinstance(message, AIMessage) and message.tool_calls:
-                    print(f"   - AIMessage has {len(message.tool_calls)} tool calls.")
-                    for tc in message.tool_calls:
-                        tc_dict = tc if isinstance(tc, dict) else tc.dict()
-                        tool_call = ToolCall(name=tc_dict.get("name"), arguments=tc_dict.get("args"))
-                        llm_tool_calls.append(tool_call)
-                        print(f"     - Extracted ToolCall: name='{tool_call.name}', args='{tool_call.arguments}'")
-                elif isinstance(message, ToolMessage):
-                    has_tool_message = True
-                    print(f"   - ToolMessage content: {message.content[:100]}...")
-                    try:
-                        context_data = json.loads(message.content)
-                        contexts.append(context_data)
-                        print(f"   - Appended JSON context: {json.dumps(context_data)[:100]}...")
-                    except (json.JSONDecodeError, TypeError) as e:
-                        contexts.append(message.content)
-                        print(f"   - Appended string context (JSON decode error: {e}): {message.content[:100]}...")
-
-            eval_data.llm_tool_calls = llm_tool_calls
-            eval_data.context = contexts
-            print(f" LangGraph - Total tool calls extracted: {len(eval_data.llm_tool_calls)}")
-            print(f" LangGraph - Total contexts extracted: {len(eval_data.context)}")
-
-            # --- Conditional Prompt/Instruction for Rater ---
-            eval_data.prompt = eval_data.query
-            if has_tool_message and eval_data.context:
-                context_str = ", ".join([json.dumps(c) if isinstance(c, dict) else str(c) for c in eval_data.context])
+            eval_data.llm_output = query_response.get("output") or ""
+            messages = query_response.get("state", {}).get("messages", [])
+            tool_calls, contexts = extract_tool_calls_and_context(
+                messages[initial_message_count:]
+            )
+            eval_data.llm_tool_calls = tool_calls
+            eval_data.prompt = eval_data.query or ""
+            if contexts:
+                eval_data.context = contexts
                 eval_data.instruction = (
-                    f"Answer the user's query '{eval_data.query}' based *only* on the provided JSON tool outputs. "
-                    f"The tool outputs are: {context_str}"
+                    f"Answer the user's query '{eval_data.query}' based *only* on "
+                    f"the provided JSON tool outputs. The tool outputs are: "
+                    f"{_context_to_str(contexts)}"
                 )
-                print(" LangGraph - Setting instruction for tool-use query with explicit context.")
             else:
-                # If no tools were used, instruct the rater to use the system prompt as grounding.
-                eval_data.instruction = (
-                    "Answer the user's query based on the following system information: \n\n" + PROMPT
-                )
-                # Ensure context is empty if no tool outputs
+                # Without tool outputs, the system prompt is the grounding.
                 eval_data.context = []
-                print(" LangGraph - Setting instruction for non-tool-use query (using system prompt).")
-
-        if eval_data.reset:
-            print(f" LangGraph - eval_data.reset is True. Attempting to reset session '{session_id}'.")
-            if hasattr(orc, "user_session_reset"):
+                eval_data.instruction = (
+                    "Answer the user's query based on the following system "
+                    "information: \n\n" + PROMPT
+                )
+            print(
+                f"    tool calls: {[t.name for t in tool_calls]}, "
+                f"contexts: {len(contexts)}"
+            )
+        except Exception as e:
+            print(f"ERROR: failed to run query '{eval_data.query}': {e}")
+        finally:
+            # Reset even after a failure so state never leaks into the next golden.
+            if eval_data.reset:
                 orc.user_session_reset(session, session_id)
-                print(f" LangGraph - Session '{session_id}' reset.")
-            else:
-                print("Warning: Orchestrator missing 'user_session_reset' method.")
-    print(" LangGraph evaluation run complete.")
+    print("LangGraph evaluation run complete.")
     return eval_list
+
 
 async def run_llm_for_eval(
     eval_list: List[EvalData],
@@ -138,7 +147,9 @@ async def run_llm_for_eval(
         # 'orc' is the LangGraph orchestrator object
         return await _run_llm_for_eval_langgraph(eval_list, orc, session, session_id)
     else:
-        raise ValueError(f"Unknown or unsupported orchestration_type: {orchestration_type}. Only 'langgraph' is supported.")
+        raise ValueError(
+            f"Unknown or unsupported orchestration_type: {orchestration_type}. Only 'langgraph' is supported."
+        )
 
 
 def evaluate_retrieval_phase(
@@ -223,6 +234,7 @@ def evaluate_response_phase(
     ).evaluate()
     return eval_result
 
+
 def evaluate_retrieval_trajectory_phase(
     eval_datas: List[EvalData], experiment_name: str
 ) -> evaluation_base.EvalResult:
@@ -233,7 +245,7 @@ def evaluate_retrieval_trajectory_phase(
     predicted_trajectories = []
     reference_trajectories = []
     responses = []
-    references = []        
+    references = []
 
     # Define the dummy tool to bypass the empty list API restriction
     NO_ACTION_TOOL = {"tool_name": "no_action_required", "tool_input": "{}"}
@@ -242,10 +254,12 @@ def evaluate_retrieval_trajectory_phase(
         # 1. Translate PREDICTED tools
         pred_list = []
         for tc in e.llm_tool_calls:
-            pred_list.append({
-                "tool_name": tc.name,
-                "tool_input": json.dumps(tc.arguments)
-            })
+            pred_list.append(
+                {
+                    "tool_name": tc.name,
+                    "tool_input": json.dumps(tc.arguments, sort_keys=True),
+                }
+            )
         # If the LLM didn't call any tools, insert the dummy tool
         if not pred_list:
             pred_list = [NO_ACTION_TOOL]
@@ -253,10 +267,12 @@ def evaluate_retrieval_trajectory_phase(
         # 2. Translate REFERENCE tools
         ref_list = []
         for tc in e.tool_calls:
-            ref_list.append({
-                "tool_name": tc.name,
-                "tool_input": json.dumps(tc.arguments, sort_keys=True)
-            })
+            ref_list.append(
+                {
+                    "tool_name": tc.name,
+                    "tool_input": json.dumps(tc.arguments, sort_keys=True),
+                }
+            )
         # If the Golden data expects no tools, insert the dummy tool
         if not ref_list:
             ref_list = [NO_ACTION_TOOL]
@@ -274,18 +290,20 @@ def evaluate_retrieval_trajectory_phase(
             "predicted_trajectory": predicted_trajectories,
             "reference_trajectory": reference_trajectories,
             "response": responses,
-            "reference": references,        
+            "reference": references,
         }
     )
 
-    # Run evaluation 
-    print(f"\n--- Running Trajectory Evaluation for Experiment: {experiment_name}_trajectory ---")
+    # Run evaluation
+    print(
+        f"\n--- Running Trajectory Evaluation for Experiment: {experiment_name}_trajectory ---"
+    )
     eval_result = EvalTask(
         dataset=eval_dataset,
         metrics=retrieval_trajectory_metrics,
-        experiment=experiment_name + "-trajectory", 
+        experiment=experiment_name + "-trajectory",
     ).evaluate()
-    
+
     return eval_result
 
 

@@ -16,15 +16,21 @@ from vertexai.preview.evaluation import MetricPromptTemplateExamples, PointwiseM
 
 text_quality_metric = PointwiseMetric(
     metric="text_quality",
-    metric_prompt_template=MetricPromptTemplateExamples.get_prompt_template("text_quality"),
+    metric_prompt_template=MetricPromptTemplateExamples.get_prompt_template(
+        "text_quality"
+    ),
 )
 summarization_quality_metric = PointwiseMetric(
     metric="summarization_quality",
-    metric_prompt_template=MetricPromptTemplateExamples.get_prompt_template("summarization_quality"),
+    metric_prompt_template=MetricPromptTemplateExamples.get_prompt_template(
+        "summarization_quality"
+    ),
 )
 question_answering_quality_metric = PointwiseMetric(
     metric="question_answering_quality",
-    metric_prompt_template=MetricPromptTemplateExamples.get_prompt_template("question_answering_quality"),
+    metric_prompt_template=MetricPromptTemplateExamples.get_prompt_template(
+        "question_answering_quality"
+    ),
 )
 response_phase_metrics = [
     text_quality_metric,

@@ -53,7 +53,7 @@ class EvalData(BaseModel):
         default="",
         description="User input for the Gen AI model or application. It's optional in some cases.",
     )
-    context: Optional[List[Dict[str, Any] | List[Dict[str, Any]]]] = Field(
+    context: Optional[List[Any]] = Field(
         default=None, description="Context given to llm in order to answer user query"
     )
     output: Optional[str] = Field(

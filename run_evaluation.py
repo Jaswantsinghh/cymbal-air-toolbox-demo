@@ -20,6 +20,8 @@ import pandas as pd
 from google.auth.transport.requests import Request
 from google.oauth2.id_token import fetch_id_token
 
+from agent import Agent as LangGraphAgent
+
 # Import the evaluation functions and goldens from the package
 from evaluation import (
     evaluate_response_phase,
@@ -29,16 +31,10 @@ from evaluation import (
     run_llm_for_eval,
 )
 
-try:
-    from agent import Agent as LangGraphAgent
-    print("Successfully imported LangGraph 'Agent' from agent package.")
-except ImportError as e:
-    print(f"Error: Failed to import 'Agent' from agent package: {e}")
-    print("Please ensure 'agent/__init__.py' and 'agent/agent.py' exist.")
-    LangGraphAgent = None
 
-
-def export_metrics_table_csv(retrieval: pd.DataFrame, response: pd.DataFrame, trajectory: pd.DataFrame):
+def export_metrics_table_csv(
+    retrieval: pd.DataFrame, response: pd.DataFrame, trajectory: pd.DataFrame
+):
     """
     Export detailed metrics table to csv file
     """
@@ -57,7 +53,7 @@ async def main():
     # --- Configuration ---
     USER_ID_TOKEN = os.getenv("USER_ID_TOKEN", default=None)
     CLIENT_ID = os.getenv("CLIENT_ID", default="")
-    EXPORT_CSV = bool(os.getenv("EXPORT_CSV", default=False))
+    EXPORT_CSV = os.getenv("EXPORT_CSV", default="").lower() in ("1", "true", "yes")
 
     RETRIEVAL_EXPERIMENT_NAME = os.getenv(
         "RETRIEVAL_EXPERIMENT_NAME", default="retrieval-phase-eval"
@@ -73,12 +69,6 @@ async def main():
     print(f"Running evaluation for ORCHESTRATION_TYPE: {ORCHESTRATION_TYPE}")
 
     # --- Setup Orchestrator ---
-    orc_object = None
-    if LangGraphAgent is None:
-        raise ImportError(
-            "Cannot run 'langgraph' eval: 'Agent' class not found. "
-            "Import from 'agent' package failed."
-        )
     # Instantiate the LangGraph agent class
     print("Instantiating LangGraphAgent...")
     orc_object = LangGraphAgent()
@@ -111,8 +101,9 @@ async def main():
                 "Warning: Orchestrator has no 'set_user_session_header' method. Skipping auth."
             )
     else:
-        print("Warning: CLIENT_ID or USER_ID_TOKEN not set. Auth-required tools may fail.")
-
+        print(
+            "Warning: CLIENT_ID or USER_ID_TOKEN not set. Auth-required tools may fail."
+        )
 
     # --- Run Evaluation ---
     print("Running LLM for evaluation...")
@@ -147,9 +138,9 @@ async def main():
             retrieval_eval_results.metrics_table,
             response_eval_results.metrics_table,
             trajectory_eval_results.metrics_table,
-
         )
         print("Export complete.")
+
 
 if __name__ == "__main__":
     asyncio.run(main())
